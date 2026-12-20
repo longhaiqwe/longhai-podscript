@@ -9,6 +9,7 @@ import { resolveScriptPath, runTranscript, RunHandle, RunResult } from "./runner
 import { ensureEnvReady, isEnvReady } from "./env";
 import { confirmDepsConsent } from "./consentModal";
 import { importTranscripts, NoteOverride } from "./note";
+import { PodcastPlayer } from "./player";
 import {
 	LonghaiPodscriptPanel,
 	VIEW_TYPE_LONGHAI_PODSCRIPT,
@@ -36,6 +37,7 @@ export function describeResolver(resolver: unknown): string {
 export default class LonghaiPodscriptPlugin extends Plugin {
 	settings: LonghaiPodscriptSettings = DEFAULT_SETTINGS;
 	task: TaskState = initialTaskState();
+	readonly player = new PodcastPlayer();
 	private activeRun: RunHandle | null = null;
 	/** 上一次获取的参数，用于失败后「重试」。 */
 	private lastFetchArgs: {
@@ -74,6 +76,7 @@ export default class LonghaiPodscriptPlugin extends Plugin {
 	onunload(): void {
 		this.activeRun?.cancel();
 		this.activeRun = null;
+		this.player.destroy();
 	}
 
 	async activatePanel(): Promise<void> {
