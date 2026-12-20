@@ -102,6 +102,12 @@ export class LonghaiPodscriptPanel extends ItemView {
 	private renderedLog = 0;
 	private built = false;
 
+	// 笔记翻译按钮状态（按 vault 路径记录，避免任务卡片刷新时丢失状态）
+	private translateStates = new Map<
+		string,
+		{ status: "idle" | "translating" | "translated" | "skipped" | "error"; label: string }
+	>();
+
 	// 播放器 UI 同步状态
 	private unsubscribePlayer: (() => void) | null = null;
 	private isSeeking = false;
@@ -863,7 +869,8 @@ export class LonghaiPodscriptPanel extends ItemView {
 		if (task.results.length > 0) {
 			this.taskResultEl.createDiv({ text: "生成的文字稿笔记", cls: "sp-results-head" });
 			for (const r of task.results) {
-				const link = this.taskResultEl.createEl("a", { cls: "sp-result-link" });
+				const row = this.taskResultEl.createDiv({ cls: "sp-result-row" });
+				const link = row.createEl("a", { cls: "sp-result-link" });
 				setIcon(link.createSpan({ cls: "sp-result-icon" }), "file-text");
 				link.createSpan({ text: r.name, cls: "sp-result-name" });
 				setIcon(link.createSpan({ cls: "sp-result-open" }), "arrow-up-right");
@@ -871,6 +878,53 @@ export class LonghaiPodscriptPanel extends ItemView {
 					e.preventDefault();
 					const file = this.plugin.app.vault.getAbstractFileByPath(r.path);
 					if (file instanceof TFile) void this.plugin.app.workspace.getLeaf(true).openFile(file);
+				};
+
+				const tState = this.translateStates.get(r.path) ?? {
+					status: "idle" as const,
+					label: "翻译为中文",
+				};
+				const trBtn = row.createEl("button", {
+					cls: `sp-translate-btn is-${tState.status}`,
+					attr: {
+						type: "button",
+						title: "将英文文字稿翻译为中文（保留英文原文）",
+					},
+				});
+				const trIcon = trBtn.createSpan({ cls: "sp-translate-icon" });
+				setIcon(
+					trIcon,
+					tState.status === "translating"
+						? "loader"
+						: tState.status === "translated"
+							? "check"
+							: "languages",
+				);
+				const trLabel = trBtn.createSpan({ text: tState.label });
+				trBtn.disabled = tState.status === "translating" || tState.status === "translated";
+				trBtn.onclick = async () => {
+					if (this.translateStates.get(r.path)?.status === "translating") return;
+					this.translateStates.set(r.path, { status: "translating", label: "翻译中…" });
+					trBtn.disabled = true;
+					trBtn.className = "sp-translate-btn is-translating";
+					trIcon.empty();
+					setIcon(trIcon, "loader");
+					trLabel.setText("翻译中…");
+
+					const res = await this.plugin.translateNoteToChinese(r.path, ({ current, total }) => {
+						const progressLabel = total > 1 ? `翻译中 ${current}/${total}` : "翻译中…";
+						this.translateStates.set(r.path, { status: "translating", label: progressLabel });
+						if (trLabel.isConnected) trLabel.setText(progressLabel);
+					});
+
+					if (res.status === "translated" || res.status === "skipped-already-translated") {
+						this.translateStates.set(r.path, { status: "translated", label: "已翻译" });
+					} else if (res.status === "skipped-not-english") {
+						this.translateStates.set(r.path, { status: "skipped", label: "非英文" });
+					} else {
+						this.translateStates.set(r.path, { status: "error", label: "重试翻译" });
+					}
+					this.update();
 				};
 			}
 		}

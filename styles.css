@@ -696,11 +696,19 @@
 	color: var(--text-muted);
 }
 
+.sp-result-row {
+	display: flex;
+	align-items: stretch;
+	gap: 6px;
+	margin-top: 6px;
+}
+
 .sp-result-link {
+	flex: 1 1 auto;
+	min-width: 0;
 	display: flex;
 	align-items: center;
 	gap: 8px;
-	margin-top: 6px;
 	padding: 9px 10px;
 	border-radius: 8px;
 	background: var(--background-primary);
@@ -708,6 +716,58 @@
 	cursor: pointer;
 	text-decoration: none;
 	transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.sp-translate-btn {
+	flex-shrink: 0;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 4px;
+	padding: 0 10px;
+	border-radius: 8px;
+	border: 1px solid var(--background-modifier-border);
+	background: var(--background-primary);
+	color: var(--text-normal);
+	font-size: 11px;
+	font-weight: 500;
+	white-space: nowrap;
+	cursor: pointer;
+	transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+.sp-translate-btn:hover:not(:disabled) {
+	border-color: var(--interactive-accent);
+	color: var(--text-accent);
+	background: var(--background-modifier-hover);
+}
+
+.sp-translate-btn:disabled {
+	cursor: default;
+	opacity: 0.7;
+}
+
+.sp-translate-btn.is-translated {
+	border-color: var(--color-green);
+	color: var(--color-green);
+}
+
+.sp-translate-btn.is-error {
+	border-color: var(--color-red);
+	color: var(--text-error);
+}
+
+.sp-translate-btn.is-translating .sp-translate-icon {
+	animation: sp-spin 0.9s linear infinite;
+}
+
+.sp-translate-icon {
+	display: inline-flex;
+}
+
+.sp-translate-icon svg {
+	width: 13px;
+	height: 13px;
 }
 
 .sp-result-link:hover {
