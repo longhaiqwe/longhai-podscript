@@ -1,5 +1,6 @@
 import { ItemView, WorkspaceLeaf, TFile, setIcon } from "obsidian";
 import type LonghaiPodscriptPlugin from "./main";
+import { formatTime, isSameEpisode, PlayerState, validateAudioUrl } from "./player";
 import {
 	searchPodcasts,
 	searchEpisodes,
@@ -73,6 +74,18 @@ export class LonghaiPodscriptPanel extends ItemView {
 	private tabsEl!: HTMLElement;
 	private resultsEl!: HTMLElement;
 	private manualArea!: HTMLTextAreaElement;
+	private playerCardEl!: HTMLElement;
+	private playerArtWrapEl!: HTMLElement;
+	private playerTitleEl!: HTMLElement;
+	private playerSubEl!: HTMLElement;
+	private playerPlayBtn!: HTMLButtonElement;
+	private playerPlayIconEl!: HTMLElement;
+	private playerSeekEl!: HTMLInputElement;
+	private playerCurTimeEl!: HTMLElement;
+	private playerDurTimeEl!: HTMLElement;
+	private playerErrorEl!: HTMLElement;
+	private playerErrorTextEl!: HTMLElement;
+	private playerRetryBtn!: HTMLButtonElement;
 	private taskCardEl!: HTMLElement;
 	private statusDotEl!: HTMLElement;
 	private statusEl!: HTMLElement;
@@ -88,6 +101,26 @@ export class LonghaiPodscriptPanel extends ItemView {
 	private startBtn!: HTMLButtonElement;
 	private renderedLog = 0;
 	private built = false;
+
+	// 笔记翻译按钮状态（按 vault 路径记录，避免任务卡片刷新时丢失状态）
+	private translateStates = new Map<
+		string,
+		{ status: "idle" | "translating" | "translated" | "skipped" | "error"; label: string }
+	>();
+
+	// 播放器 UI 同步状态
+	private unsubscribePlayer: (() => void) | null = null;
+	private isSeeking = false;
+	private lastPlayerArtwork = "";
+	private lastPlayerStatus: PlayerState["status"] | null = null;
+	private lastPlayerUrl = "";
+	private episodePlayButtons: Array<{ ep: EpisodeResult; btn: HTMLButtonElement; usable: boolean }> = [];
+	private detailPlayRef: {
+		ep: EpisodeResult;
+		btn: HTMLButtonElement;
+		icon: HTMLElement;
+		label: HTMLElement;
+	} | null = null;
 
 	constructor(leaf: WorkspaceLeaf, plugin: LonghaiPodscriptPlugin) {
 		super(leaf);
@@ -107,6 +140,10 @@ export class LonghaiPodscriptPanel extends ItemView {
 	onOpen(): Promise<void> {
 		this.build();
 		this.update();
+		this.unsubscribePlayer?.();
+		this.unsubscribePlayer = this.plugin.player.subscribe((state) => {
+			this.handlePlayerState(state);
+		});
 		this.registerInterval(
 			window.setInterval(() => {
 				if (this.plugin.task.status === "running") this.updateElapsed();
@@ -116,6 +153,14 @@ export class LonghaiPodscriptPanel extends ItemView {
 	}
 
 	onClose(): Promise<void> {
+		this.unsubscribePlayer?.();
+		this.unsubscribePlayer = null;
+		this.episodePlayButtons = [];
+		this.detailPlayRef = null;
+		this.isSeeking = false;
+		this.lastPlayerArtwork = "";
+		this.lastPlayerStatus = null;
+		this.lastPlayerUrl = "";
 		this.contentEl.empty();
 		this.built = false;
 		return Promise.resolve();
@@ -176,8 +221,11 @@ export class LonghaiPodscriptPanel extends ItemView {
 		// —— 中间唯一的纵向滚动区 ——
 		this.resultsEl = root.createDiv({ cls: "sp-search-results" });
 
-		// —— 固定底部区（手动获取 + 任务卡片，常驻底部）——
+		// —— 固定底部区（播放器 + 手动获取 + 任务卡片，常驻底部）——
 		const footer = root.createDiv({ cls: "sp-footer" });
+
+		// —— 迷你播放器（有选中播放单集时显示，不干扰手动获取与转录任务）——
+		this.buildPlayerCard(footer);
 
 		// —— 手动输入（折叠）——
 		const details = footer.createEl("details", { cls: "sp-manual" });
@@ -220,8 +268,101 @@ export class LonghaiPodscriptPanel extends ItemView {
 
 		this.built = true;
 		this.renderedLog = 0;
+		this.lastPlayerArtwork = "";
+		this.lastPlayerStatus = null;
+		this.lastPlayerUrl = "";
 		this.syncSearchClear();
 		this.renderResults();
+		this.updatePlayer(this.plugin.player.getState());
+	}
+
+	private buildPlayerCard(footer: HTMLElement): void {
+		const card = footer.createDiv({ cls: "sp-player sp-hidden" });
+		this.playerCardEl = card;
+
+		const head = card.createDiv({ cls: "sp-player-head" });
+		this.playerArtWrapEl = head.createDiv({ cls: "sp-player-art-wrap" });
+
+		const info = head.createDiv({ cls: "sp-player-info" });
+		this.playerTitleEl = info.createDiv({ cls: "sp-player-title" });
+		this.playerSubEl = info.createDiv({ cls: "sp-player-sub" });
+
+		const closeBtn = head.createEl("button", {
+			cls: "sp-player-close",
+			attr: { type: "button", "aria-label": "停止并关闭播放器", title: "停止并关闭播放器" },
+		});
+		setIcon(closeBtn, "x");
+		closeBtn.onclick = () => {
+			this.isSeeking = false;
+			this.plugin.player.stop();
+		};
+
+		const controls = card.createDiv({ cls: "sp-player-controls" });
+		this.playerPlayBtn = controls.createEl("button", {
+			cls: "sp-player-play-btn",
+			attr: { type: "button", "aria-label": "播放", title: "播放 / 暂停" },
+		});
+		this.playerPlayIconEl = this.playerPlayBtn.createSpan({ cls: "sp-player-play-icon" });
+		setIcon(this.playerPlayIconEl, "play");
+		this.playerPlayBtn.onclick = () => this.plugin.player.togglePlayPause();
+
+		const progress = controls.createDiv({ cls: "sp-player-progress" });
+		this.playerSeekEl = progress.createEl("input", {
+			cls: "sp-player-seek",
+			attr: {
+				type: "range",
+				min: "0",
+				max: "1000",
+				step: "1",
+				value: "0",
+				"aria-label": "播放进度",
+			},
+		});
+		const startSeek = () => {
+			this.isSeeking = true;
+		};
+		const endSeek = () => {
+			this.isSeeking = false;
+		};
+		this.playerSeekEl.addEventListener("pointerdown", startSeek);
+		this.playerSeekEl.addEventListener("mousedown", startSeek);
+		this.playerSeekEl.addEventListener("touchstart", startSeek, { passive: true });
+		this.playerSeekEl.addEventListener("pointerup", endSeek);
+		this.playerSeekEl.addEventListener("mouseup", endSeek);
+		this.playerSeekEl.addEventListener("touchend", endSeek);
+		this.playerSeekEl.addEventListener("pointercancel", endSeek);
+		this.playerSeekEl.addEventListener("blur", endSeek);
+		this.playerSeekEl.addEventListener("input", () => {
+			const state = this.plugin.player.getState();
+			const ratio = Math.max(0, Math.min(1, Number(this.playerSeekEl.value) / 1000));
+			this.playerSeekEl.style.setProperty("--sp-seek-pct", `${(ratio * 100).toFixed(2)}%`);
+			if (state.duration > 0) {
+				this.playerCurTimeEl.setText(formatTime(ratio * state.duration));
+			}
+		});
+		this.playerSeekEl.addEventListener("change", () => {
+			const state = this.plugin.player.getState();
+			const ratio = Math.max(0, Math.min(1, Number(this.playerSeekEl.value) / 1000));
+			this.isSeeking = false;
+			if (state.duration > 0) {
+				this.plugin.player.seek(ratio * state.duration);
+			}
+		});
+
+		const times = progress.createDiv({ cls: "sp-player-times" });
+		this.playerCurTimeEl = times.createSpan({ text: "00:00", cls: "sp-player-time-cur" });
+		this.playerDurTimeEl = times.createSpan({ text: "--:--", cls: "sp-player-time-dur" });
+
+		this.playerErrorEl = card.createDiv({ cls: "sp-player-error sp-hidden" });
+		setIcon(this.playerErrorEl.createSpan({ cls: "sp-player-error-icon" }), "alert-triangle");
+		this.playerErrorTextEl = this.playerErrorEl.createSpan({ cls: "sp-player-error-text" });
+		this.playerRetryBtn = this.playerErrorEl.createEl("button", {
+			cls: "sp-player-retry sp-hidden",
+			attr: { type: "button" },
+		});
+		setIcon(this.playerRetryBtn.createSpan({ cls: "sp-player-retry-icon" }), "rotate-ccw");
+		this.playerRetryBtn.createSpan({ text: "重试" });
+		this.playerRetryBtn.onclick = () => this.plugin.player.retry();
 	}
 
 	private syncSearchClear(): void {
@@ -296,6 +437,8 @@ export class LonghaiPodscriptPanel extends ItemView {
 	private renderResults(): void {
 		const el = this.resultsEl;
 		el.empty();
+		this.episodePlayButtons = [];
+		this.detailPlayRef = null;
 
 		// 标签仅在有搜索结果、且不在详情/下钻/搜索中/出错时显示。
 		const showTabs =
@@ -477,8 +620,25 @@ export class LonghaiPodscriptPanel extends ItemView {
 			metaRow.createSpan({ text: "⚡ 秒级出稿", cls: "sp-ep-tag-fast" });
 		}
 
-		// 操作栏（醒目的主获取按钮）
+		// 操作栏（播放 + 主获取按钮）
 		const actionRow = wrap.createDiv({ cls: "sp-ep-actions" });
+		const hasAudio = validateAudioUrl(ep.audioUrl).ok;
+		const playBtn = actionRow.createEl("button", {
+			cls: "sp-ep-play-btn",
+			attr: { type: "button" },
+		});
+		const playIcon = playBtn.createSpan({ cls: "sp-ep-play-icon" });
+		const playLabel = playBtn.createSpan({ cls: "sp-ep-play-label" });
+		playBtn.disabled = !hasAudio;
+		if (!hasAudio) {
+			playBtn.setAttr("title", "该单集没有可用的音频地址");
+		}
+		playBtn.onclick = () => {
+			this.plugin.player.toggleEpisode(ep);
+		};
+		this.detailPlayRef = { ep, btn: playBtn, icon: playIcon, label: playLabel };
+		this.syncDetailPlayButton(this.plugin.player.getState());
+
 		const isRunning = this.plugin.task.status === "running";
 		const fetchBtn = actionRow.createEl("button", {
 			cls: "mod-cta sp-ep-fetch-btn",
@@ -565,6 +725,27 @@ export class LonghaiPodscriptPanel extends ItemView {
 		// 点击主体：下钻进入单集详情介绍页，供用户初步判断
 		item.onclick = () => this.drillIntoEpisode(ep);
 
+		// 右侧快捷播放按钮（阻止冒泡，避免进入详情）
+		const playable = validateAudioUrl(ep.audioUrl).ok;
+		const playBtn = item.createEl("button", {
+			cls: "sp-item-action sp-item-play",
+			attr: {
+				type: "button",
+				"aria-label": playable ? `播放《${ep.title}》` : "该单集无可用音频",
+				title: playable ? "播放 / 暂停音频" : "该单集无可用音频",
+			},
+		});
+		playBtn.disabled = !playable;
+		setIcon(playBtn, "play");
+		if (playable) {
+			playBtn.onclick = (e) => {
+				e.stopPropagation();
+				this.plugin.player.toggleEpisode(ep);
+			};
+		}
+		this.episodePlayButtons.push({ ep, btn: playBtn, usable: playable });
+		this.syncSingleEpisodePlayButton(playBtn, ep, playable, this.plugin.player.getState());
+
 		// 右侧快捷获取图标（阻止冒泡，避免进入详情）
 		const action = item.createSpan({ cls: "sp-item-action sp-item-fetch" });
 		action.setAttr("title", "直接获取文字稿");
@@ -615,6 +796,7 @@ export class LonghaiPodscriptPanel extends ItemView {
 	/** 供插件在状态变化时调用。 */
 	update(): void {
 		if (!this.built) this.build();
+		this.updatePlayer(this.plugin.player.getState());
 		const task = this.plugin.task;
 		const running = task.status === "running";
 
@@ -687,7 +869,8 @@ export class LonghaiPodscriptPanel extends ItemView {
 		if (task.results.length > 0) {
 			this.taskResultEl.createDiv({ text: "生成的文字稿笔记", cls: "sp-results-head" });
 			for (const r of task.results) {
-				const link = this.taskResultEl.createEl("a", { cls: "sp-result-link" });
+				const row = this.taskResultEl.createDiv({ cls: "sp-result-row" });
+				const link = row.createEl("a", { cls: "sp-result-link" });
 				setIcon(link.createSpan({ cls: "sp-result-icon" }), "file-text");
 				link.createSpan({ text: r.name, cls: "sp-result-name" });
 				setIcon(link.createSpan({ cls: "sp-result-open" }), "arrow-up-right");
@@ -696,8 +879,217 @@ export class LonghaiPodscriptPanel extends ItemView {
 					const file = this.plugin.app.vault.getAbstractFileByPath(r.path);
 					if (file instanceof TFile) void this.plugin.app.workspace.getLeaf(true).openFile(file);
 				};
+
+				const tState = this.translateStates.get(r.path) ?? {
+					status: "idle" as const,
+					label: "翻译为中文",
+				};
+				const trBtn = row.createEl("button", {
+					cls: `sp-translate-btn is-${tState.status}`,
+					attr: {
+						type: "button",
+						title: "将英文文字稿翻译为中文（保留英文原文）",
+					},
+				});
+				const trIcon = trBtn.createSpan({ cls: "sp-translate-icon" });
+				setIcon(
+					trIcon,
+					tState.status === "translating"
+						? "loader"
+						: tState.status === "translated"
+							? "check"
+							: "languages",
+				);
+				const trLabel = trBtn.createSpan({ text: tState.label });
+				trBtn.disabled = tState.status === "translating" || tState.status === "translated";
+				trBtn.onclick = async () => {
+					if (this.translateStates.get(r.path)?.status === "translating") return;
+					this.translateStates.set(r.path, { status: "translating", label: "翻译中…" });
+					trBtn.disabled = true;
+					trBtn.className = "sp-translate-btn is-translating";
+					trIcon.empty();
+					setIcon(trIcon, "loader");
+					trLabel.setText("翻译中…");
+
+					const res = await this.plugin.translateNoteToChinese(r.path, ({ current, total }) => {
+						const progressLabel = total > 1 ? `翻译中 ${current}/${total}` : "翻译中…";
+						this.translateStates.set(r.path, { status: "translating", label: progressLabel });
+						if (trLabel.isConnected) trLabel.setText(progressLabel);
+					});
+
+					if (res.status === "translated" || res.status === "skipped-already-translated") {
+						this.translateStates.set(r.path, { status: "translated", label: "已翻译" });
+					} else if (res.status === "skipped-not-english") {
+						this.translateStates.set(r.path, { status: "skipped", label: "非英文" });
+					} else {
+						this.translateStates.set(r.path, { status: "error", label: "重试翻译" });
+					}
+					this.update();
+				};
 			}
 		}
+	}
+
+	private handlePlayerState(state: PlayerState): void {
+		if (!this.built) return;
+		const currentUrl = state.episode?.audioUrl ?? "";
+		const statusOrTrackChanged =
+			state.status !== this.lastPlayerStatus || currentUrl !== this.lastPlayerUrl;
+		this.updatePlayer(state);
+		if (statusOrTrackChanged) {
+			this.syncAllPlayButtons(state);
+			this.lastPlayerStatus = state.status;
+			this.lastPlayerUrl = currentUrl;
+		}
+	}
+
+	private updatePlayer(state: PlayerState): void {
+		if (!this.playerCardEl) return;
+		const ep = state.episode;
+		const visible = !!ep && state.status !== "idle";
+		this.playerCardEl.toggleClass("sp-hidden", !visible);
+		this.playerCardEl.dataset.status = state.status;
+		if (!ep || !visible) return;
+
+		if (ep.artwork !== this.lastPlayerArtwork) {
+			this.playerArtWrapEl.empty();
+			if (ep.artwork) {
+				this.playerArtWrapEl.createEl("img", {
+					cls: "sp-player-art",
+					attr: { src: ep.artwork, alt: "" },
+				});
+			} else {
+				const ph = this.playerArtWrapEl.createDiv({ cls: "sp-player-art sp-player-art-ph" });
+				setIcon(ph, "podcast");
+			}
+			this.lastPlayerArtwork = ep.artwork;
+		}
+
+		this.playerTitleEl.setText(ep.title);
+		this.playerTitleEl.setAttr("title", ep.title);
+		this.playerSubEl.setText(ep.podcast || "播客音频");
+
+		const isPlaying = state.status === "playing";
+		const isLoading = state.status === "loading";
+		const isError = state.status === "error";
+		const canControlPlay = !isError || state.canRetry;
+
+		this.playerPlayBtn.disabled = !canControlPlay;
+		this.playerPlayBtn.toggleClass("is-loading", isLoading);
+		this.playerPlayIconEl.empty();
+		setIcon(
+			this.playerPlayIconEl,
+			isLoading ? "loader" : isPlaying ? "pause" : "play",
+		);
+		const playLabel = isLoading
+			? "暂停（加载中）"
+			: isPlaying
+				? "暂停"
+				: state.status === "ended"
+					? "重新播放"
+					: isError
+						? state.canRetry
+							? "重试播放"
+							: "无法播放"
+						: "播放";
+		this.playerPlayBtn.setAttr("aria-label", playLabel);
+		this.playerPlayBtn.setAttr("title", playLabel);
+
+		const hasDuration = Number.isFinite(state.duration) && state.duration > 0;
+		const canSeek = hasDuration && !isError;
+		this.playerSeekEl.disabled = !canSeek;
+
+		if (!this.isSeeking) {
+			const ratio = hasDuration ? Math.max(0, Math.min(1, state.currentTime / state.duration)) : 0;
+			this.playerSeekEl.value = String(Math.round(ratio * 1000));
+			this.playerSeekEl.style.setProperty("--sp-seek-pct", `${(ratio * 100).toFixed(2)}%`);
+			this.playerCurTimeEl.setText(formatTime(state.currentTime));
+		}
+		this.playerDurTimeEl.setText(hasDuration ? formatTime(state.duration) : "--:--");
+
+		const showError = isError && !!state.errorText;
+		this.playerErrorEl.toggleClass("sp-hidden", !showError);
+		if (showError) {
+			this.playerErrorTextEl.setText(state.errorText);
+			this.playerRetryBtn.toggleClass("sp-hidden", !state.canRetry);
+		}
+	}
+
+	private syncAllPlayButtons(state: PlayerState): void {
+		for (const ref of this.episodePlayButtons) {
+			this.syncSingleEpisodePlayButton(ref.btn, ref.ep, ref.usable, state);
+		}
+		this.syncDetailPlayButton(state);
+	}
+
+	private syncSingleEpisodePlayButton(
+		btn: HTMLButtonElement,
+		ep: EpisodeResult,
+		usable: boolean,
+		state: PlayerState,
+	): void {
+		const isCurrent = isSameEpisode(state.episode, ep);
+		const isPlaying = isCurrent && state.status === "playing";
+		const isLoading = isCurrent && state.status === "loading";
+		const isError = isCurrent && state.status === "error";
+
+		btn.toggleClass("is-playing", isPlaying);
+		btn.toggleClass("is-loading", isLoading);
+		btn.toggleClass("is-error", isError);
+		btn.empty();
+		setIcon(btn, isLoading ? "loader" : isPlaying ? "pause" : isError ? "alert-circle" : "play");
+		if (usable) {
+			const label = isPlaying
+				? `暂停《${ep.title}》`
+				: isLoading
+					? `加载中，点击暂停《${ep.title}》`
+					: isError
+						? `播放失败，点击重试《${ep.title}》`
+						: `播放《${ep.title}》`;
+			btn.setAttr("aria-label", label);
+			btn.setAttr("title", label);
+		}
+	}
+
+	private syncDetailPlayButton(state: PlayerState): void {
+		const ref = this.detailPlayRef;
+		if (!ref) return;
+		const hasAudio = validateAudioUrl(ref.ep.audioUrl).ok;
+		const isCurrent = isSameEpisode(state.episode, ref.ep);
+		const isPlaying = isCurrent && state.status === "playing";
+		const isLoading = isCurrent && state.status === "loading";
+		const isEnded = isCurrent && state.status === "ended";
+		const isError = isCurrent && state.status === "error";
+
+		ref.btn.disabled = !hasAudio;
+		ref.btn.toggleClass("is-playing", isPlaying);
+		ref.btn.toggleClass("is-loading", isLoading);
+		ref.btn.toggleClass("is-error", isError);
+		ref.icon.empty();
+		setIcon(
+			ref.icon,
+			!hasAudio
+				? "volume-x"
+				: isLoading
+					? "loader"
+					: isPlaying
+						? "pause"
+						: isError
+							? "rotate-ccw"
+							: "play",
+		);
+		const text = !hasAudio
+			? "无可用音频"
+			: isLoading
+				? "加载中…"
+				: isPlaying
+					? "暂停播放"
+					: isEnded
+						? "重新播放"
+						: isError
+							? "重试播放"
+							: "播放音频";
+		ref.label.setText(text);
 	}
 
 	private updateElapsed(): void {

@@ -1,4 +1,4 @@
-import { Notice, Platform, Plugin, TFile, WorkspaceLeaf } from "obsidian";
+import { Notice, Platform, Plugin, requestUrl, TFile, WorkspaceLeaf } from "obsidian";
 import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -9,6 +9,15 @@ import { resolveScriptPath, runTranscript, RunHandle, RunResult } from "./runner
 import { ensureEnvReady, isEnvReady } from "./env";
 import { confirmDepsConsent } from "./consentModal";
 import { importTranscripts, NoteOverride } from "./note";
+import { PodcastPlayer } from "./player";
+import {
+	buildBilingualNoteContent,
+	hasTranslationSection,
+	isEnglishText,
+	splitFrontmatter,
+	translateEnglishToChinese,
+	TranslationProgress,
+} from "./translate";
 import {
 	LonghaiPodscriptPanel,
 	VIEW_TYPE_LONGHAI_PODSCRIPT,
@@ -36,7 +45,9 @@ export function describeResolver(resolver: unknown): string {
 export default class LonghaiPodscriptPlugin extends Plugin {
 	settings: LonghaiPodscriptSettings = DEFAULT_SETTINGS;
 	task: TaskState = initialTaskState();
+	readonly player = new PodcastPlayer();
 	private activeRun: RunHandle | null = null;
+	private translatingPaths = new Set<string>();
 	/** 上一次获取的参数，用于失败后「重试」。 */
 	private lastFetchArgs: {
 		inputs: string[];
@@ -66,6 +77,46 @@ export default class LonghaiPodscriptPlugin extends Plugin {
 			},
 		});
 
+		this.addCommand({
+			id: "translate-active-note",
+			name: "将当前笔记翻译为中文",
+			checkCallback: (checking) => {
+				const file = this.app.workspace.getActiveFile();
+				if (!(file instanceof TFile) || file.extension !== "md") return false;
+				if (!checking) void this.translateNoteWithNotice(file.path);
+				return true;
+			},
+		});
+
+		this.registerEvent(
+			this.app.workspace.on("file-menu", (menu, file) => {
+				if (!(file instanceof TFile) || file.extension !== "md") return;
+				menu.addItem((item) => {
+					item
+						.setTitle("Longhai Podscript：翻译为中文")
+						.setIcon("languages")
+						.onClick(() => {
+							void this.translateNoteWithNotice(file.path);
+						});
+				});
+			}),
+		);
+
+		this.registerEvent(
+			this.app.workspace.on("editor-menu", (menu, _editor, info) => {
+				const file = info.file;
+				if (!(file instanceof TFile) || file.extension !== "md") return;
+				menu.addItem((item) => {
+					item
+						.setTitle("Longhai Podscript：翻译为中文")
+						.setIcon("languages")
+						.onClick(() => {
+							void this.translateNoteWithNotice(file.path);
+						});
+				});
+			}),
+		);
+
 		this.addRibbonIcon("podcast", "Longhai Podscript：打开面板", () => this.activatePanel());
 
 		this.addSettingTab(new LonghaiPodscriptSettingTab(this.app, this));
@@ -74,6 +125,7 @@ export default class LonghaiPodscriptPlugin extends Plugin {
 	onunload(): void {
 		this.activeRun?.cancel();
 		this.activeRun = null;
+		this.player.destroy();
 	}
 
 	async activatePanel(): Promise<void> {
@@ -330,6 +382,88 @@ export default class LonghaiPodscriptPlugin extends Plugin {
 		await this.saveSettings();
 		this.refreshPanel();
 		return followed;
+	}
+
+	/** 带进度 Notice 的快捷翻译入口（供命令面板与右键菜单调用）。 */
+	private async translateNoteWithNotice(notePath: string): Promise<void> {
+		if (this.translatingPaths.has(notePath)) {
+			new Notice("该笔记正在翻译中，请稍候…", 4000);
+			return;
+		}
+		const progressNotice = new Notice("正在检查并准备翻译…", 0);
+		try {
+			await this.translateNoteToChinese(notePath, ({ current, total }) => {
+				const text = total > 1 ? `正在翻译为中文（${current}/${total}）…` : "正在翻译为中文…";
+				progressNotice.setMessage(text);
+			});
+		} finally {
+			progressNotice.hide();
+		}
+	}
+
+	/**
+	 * 手动将已生成的英文文字稿笔记翻译为中文（免费免配置 Google Translate 公共接口）。
+	 * 成功后在同一篇笔记内写入「## 中文翻译」与「## 英文原文」两个章节；失败时保持原笔记不变。
+	 */
+	async translateNoteToChinese(
+		notePath: string,
+		onProgress?: (progress: TranslationProgress) => void,
+	): Promise<{
+		status: "translated" | "skipped-not-english" | "skipped-already-translated" | "error";
+		message: string;
+	}> {
+		if (this.translatingPaths.has(notePath)) {
+			const msg = "该笔记正在翻译中，请稍候…";
+			new Notice(msg, 4000);
+			return { status: "error", message: msg };
+		}
+
+		const file = this.app.vault.getAbstractFileByPath(notePath);
+		if (!(file instanceof TFile)) {
+			const msg = "未找到对应的文字稿笔记，可能已被移动或删除。";
+			new Notice(msg, 6000);
+			return { status: "error", message: msg };
+		}
+
+		this.translatingPaths.add(notePath);
+		try {
+			const content = await this.app.vault.read(file);
+			const { body } = splitFrontmatter(content);
+
+			if (hasTranslationSection(body)) {
+				const msg = "该笔记已包含中文翻译章节，无需重复翻译。";
+				new Notice(msg, 5000);
+				return { status: "skipped-already-translated", message: msg };
+			}
+
+			if (!isEnglishText(body)) {
+				const msg = "未检测到英文正文，跳过中文翻译。";
+				new Notice(msg, 5000);
+				return { status: "skipped-not-english", message: msg };
+			}
+
+			const translated = await translateEnglishToChinese(
+				body,
+				async (url) => {
+					const res = await requestUrl({ url, method: "GET", throw: false });
+					return { status: res.status, text: res.text, json: res.json };
+				},
+				onProgress,
+			);
+
+			const updated = buildBilingualNoteContent(content, translated);
+			await this.app.vault.modify(file, updated);
+			const msg = "中文翻译完成，已更新笔记 ✅";
+			new Notice(msg, 6000);
+			return { status: "translated", message: msg };
+		} catch (err) {
+			const msg = `翻译失败（原笔记未改动）：${err instanceof Error ? err.message : String(err)}`;
+			new Notice(msg, 10000);
+			console.error("[Longhai Podscript] 翻译失败：", err);
+			return { status: "error", message: msg };
+		} finally {
+			this.translatingPaths.delete(notePath);
+		}
 	}
 
 	async loadSettings(): Promise<void> {
